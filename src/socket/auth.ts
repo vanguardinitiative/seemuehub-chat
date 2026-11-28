@@ -35,6 +35,14 @@ export interface SocketData {
   partners?: string[];
   /** The `org:{orgId}` rooms SETUP joined (ORG-CHAT-CONTRACT.md §3.4): where this member may type for a company. */
   orgRooms?: string[];
+  /**
+   * The selling account the handshake asked to act for (`auth.actingFor`,
+   * services/agency-chat.ts). Verified sockets only; checked with the
+   * backend at SETUP and on every send and delivery.
+   */
+  actingFor?: string;
+  /** The `agency:{sellerUserId}` room SETUP joined once the backend allowed it (socket/agency.ts). */
+  agencyRoom?: string;
   /** When this socket's recent REACT_MESSAGEs were accepted, for the rate limit. */
   reactionTimes?: number[];
   /**
@@ -57,7 +65,12 @@ export type SocketErrorCode =
   | "RATE_LIMITED"
   | "ORG_CHAT_BLOCKED"
   | "ORDER_COMPLETED"
-  | "CHAT_USER_BLOCKED";
+  | "CHAT_USER_BLOCKED"
+  // An agency team member acting for its selling account (services/agency-chat.ts).
+  | "AGENCY_MEMBERSHIP_REQUIRED"
+  | "AGENCY_PERMISSION_DENIED"
+  | "AGENCY_NOT_APPROVED"
+  | "AGENCY_CHAT_UNAVAILABLE";
 
 const ERROR_MESSAGES: Record<SocketErrorCode, string> = {
   AUTH_REQUIRED: "Connect with auth: { token } to use this event",
@@ -70,6 +83,10 @@ const ERROR_MESSAGES: Record<SocketErrorCode, string> = {
   ORDER_COMPLETED: "This order is completed; its chat no longer takes messages",
   // The same words whoever blocked whom (STORE-SAFETY-CONTRACT.md §2.2).
   CHAT_USER_BLOCKED: "You can't message this person",
+  AGENCY_MEMBERSHIP_REQUIRED: "You are not on this agency's team, so you cannot act for it",
+  AGENCY_PERMISSION_DENIED: "Your role in this agency does not allow this",
+  AGENCY_NOT_APPROVED: "This agency is not approved or is suspended, so no one can act for it right now",
+  AGENCY_CHAT_UNAVAILABLE: "The agency's access could not be checked right now; try again shortly",
 };
 
 /** Every refusal goes out as one `ERROR` event of this shape. */
@@ -110,9 +127,21 @@ export const socketAuthMiddleware = (socket: Socket, next: (err?: Error) => void
   }
   try {
     const { userId, expiresAt } = verifyAccessToken(raw);
+    // `auth.actingFor`: an agency team member acting for its selling account
+    // (services/agency-chat.ts). Only with a token. A value that is not an id
+    // refuses the connection, like a bad token: ACTING_FOR_INVALID.
+    const actingFor = socket.handshake.auth?.actingFor;
+    if (!isAbsent(actingFor)) {
+      if (typeof actingFor !== "string" || !/^[0-9a-fA-F]{24}$/.test(actingFor.trim())) {
+        logEvent({ msg: "socket_auth_refused", code: "ACTING_FOR_INVALID", origin: origin(socket) });
+        next(Object.assign(new Error("ACTING_FOR_INVALID"), { data: { code: "ACTING_FOR_INVALID" } }));
+        return;
+      }
+    }
     const data = dataOf(socket);
     data.userId = userId;
     data.tokenExpiresAt = expiresAt;
+    if (typeof actingFor === "string" && !isAbsent(actingFor)) data.actingFor = actingFor.trim().toLowerCase();
     next();
   } catch (error) {
     const code = error instanceof AccessTokenError ? error.code : "TOKEN_INVALID";

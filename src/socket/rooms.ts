@@ -1,5 +1,7 @@
 import type { Server } from "socket.io";
 import { dataOf, logEvent, type SocketAuthMode } from "./auth";
+import { isAgencyRoom } from "./agency";
+import { withoutSentByMember } from "@/utils/agency-chat";
 
 /**
  * Who hears what, for the Redis subscribers in config/redis.ts. Kept free of
@@ -30,7 +32,7 @@ const isOrgRoom = (room: unknown): room is string => typeof room === "string" &&
  */
 export const joinSetupRooms = (
   io: Server,
-  message: { userId: string; socketId: string; conversationId?: string; orgRooms?: unknown }
+  message: { userId: string; socketId: string; conversationId?: string; orgRooms?: unknown; agencyRooms?: unknown }
 ): "joined" | "absent" | "refused" => {
   const socket = io.sockets.sockets.get(message.socketId);
   if (!socket) return "absent";
@@ -45,6 +47,12 @@ export const joinSetupRooms = (
   // a legacy one, and a message that did would not get them either.
   if (verified && Array.isArray(message.orgRooms)) {
     for (const room of message.orgRooms) if (isOrgRoom(room)) socket.join(room);
+  }
+  // The agency room only for the socket that asked to act for that very
+  // account (socket.data.actingFor), and was allowed at SETUP.
+  const actingFor = dataOf(socket).actingFor;
+  if (verified && actingFor && Array.isArray(message.agencyRooms)) {
+    for (const room of message.agencyRooms) if (isAgencyRoom(room) && room === `agency:${actingFor}`) socket.join(room);
   }
   return "joined";
 };
@@ -68,8 +76,12 @@ export const deliverNewMessage = (
   messageData: { messageType?: unknown },
   setTimer: (fn: () => void, ms: number) => unknown = setTimeout
 ): void => {
-  const dataResponse = { type: "NEW_MESSAGE", response: { ...messageData } };
-  const dataResponseOrder = { type: "NEW_MESSAGE_PAGE", response: { ...messageData } };
+  // Every room here can hold the buyer: the member behind an agency's
+  // message (sentByMember) never goes out from here (socket/agency.ts is the
+  // agency's own view).
+  const shown = withoutSentByMember({ ...messageData });
+  const dataResponse = { type: "NEW_MESSAGE", response: shown };
+  const dataResponseOrder = { type: "NEW_MESSAGE_PAGE", response: shown };
   const delay: number = ["FILE", "VIDEO", "VOICE"].includes(String(messageData.messageType ?? "")) ? 4000 : 0;
 
   const rooms = (conversation.participants ?? [])

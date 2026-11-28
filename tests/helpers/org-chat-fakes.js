@@ -234,12 +234,14 @@ const installStore = (seed = {}) => {
  * authorize call (it may throw to be unreachable); opened and blocks are
  * recorded and answered. Every call is in `calls`; the pushes in `pushes`.
  */
-const installBackend = ({ authorize, remainingToday = 49, blocked = true } = {}) => {
+const installBackend = ({ authorize, provider, remainingToday = 49, blocked = true } = {}) => {
   const calls = [];
   const restore = stub(axios, "post", async (url, body, options) => {
     calls.push({ url, body, options });
     const path = new URL(url).pathname;
     if (path === "/api/v1/internal/org-chat/authorize") return { data: { success: true, data: authorize(body) } };
+    // Agency teams (src/services/agency-chat.ts): `provider(body)` decides; it may throw to be unreachable.
+    if (path === "/api/v1/internal/provider-access/authorize" && provider) return { data: { success: true, data: provider(body) } };
     if (path === "/api/v1/internal/org-chat/opened") return { data: { success: true, data: { remainingToday } } };
     if (path === "/api/v1/internal/org-chat/blocks") return { data: { success: true, data: { blocked } } };
     if (path === "/api/v1/internal/push/chat") return { data: { success: true, data: { sent: 1 } } };
@@ -249,6 +251,7 @@ const installBackend = ({ authorize, remainingToday = 49, blocked = true } = {})
   return {
     calls,
     authorizations: () => of("org-chat/authorize").map((call) => call.body),
+    providerChecks: () => of("provider-access/authorize").map((call) => call.body),
     opened: () => of("org-chat/opened").map((call) => call.body),
     blocks: () => of("org-chat/blocks").map((call) => call.body),
     pushes: () => of("push/chat").map((call) => call.body),

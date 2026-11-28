@@ -18,6 +18,9 @@ import { isCompletedOrderChat } from "@/utils/order-chat";
 import { withSendTransaction } from "@/utils/transaction";
 import { serialize } from "@/utils/serialize";
 import { isPrivateConversationBlocked } from "@/services/user-blocks";
+import { findAgencyConversation, findAgencyConversationByOrder } from "@/services/agency-chat";
+import { actingOrRespond } from "@/controllers/agency-acting";
+import { withoutSentByMembers } from "@/utils/agency-chat";
 
 /**
  * Thrown inside the send's transaction when the conversation is a company
@@ -443,18 +446,27 @@ const getAllMessage = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
+    // X-Seemue-Acting-For: an agency's member reads one of its order
+    // conversations as the selling account (services/agency-chat.ts).
+    const acting = await actingOrRespond(req, res, userId);
+    if (acting === undefined) return;
+    const readerId = acting ? acting.sellerUserId : userId;
+
     // messageModel has no participants array of its own to filter on, so
     // membership has to be established against the conversation first. Without
     // this the endpoint returned every message body to anyone holding any valid
     // token — and before the route gained middleware, to anyone at all.
     // The same membership-filtered findOne isParticipant does, reading what
-    // the delivered mark below needs (DELIVERY_FIELDS).
-    const conversation = await conversationModel
-      .findOne({ _id: String(conversationId), ...participantOf(userId) })
-      .select(DELIVERY_FIELDS)
-      .lean<DeliveredConversation>();
+    // the delivered mark below needs (DELIVERY_FIELDS). Acting: only an order
+    // conversation the agency sells.
+    const conversation = acting
+      ? await findAgencyConversation<DeliveredConversation>(String(conversationId), acting.sellerUserId, DELIVERY_FIELDS)
+      : await conversationModel
+          .findOne({ _id: String(conversationId), ...participantOf(userId) })
+          .select(DELIVERY_FIELDS)
+          .lean<DeliveredConversation>();
     if (!conversation) {
-      console.warn("[access] message read refused", { conversationId, userId });
+      console.warn("[access] message read refused", { conversationId, userId, acting: Boolean(acting) });
       res.status(404).json(messages.CONVERSATION_NOT_FOUND);
       return;
     }
@@ -466,14 +478,15 @@ const getAllMessage = async (req: Request, res: Response): Promise<void> => {
       .limit(limitNumber)
       .lean();
 
-    // These messages are on the caller's device now (CHAT-CONTRACT.md §5.1).
-    // Never fails the GET.
-    await deliverConversation(conversation, userId);
+    // These messages are on the reader's device now (CHAT-CONTRACT.md §5.1):
+    // for a member, the agency's. Never fails the GET.
+    await deliverConversation(conversation, readerId);
 
     res.status(200).json({
       code: messages.SUCCESSFULLY.code,
       message: messages.SUCCESSFULLY.message,
-      data: message,
+      // Who on the team wrote what is the agency's view only.
+      data: acting ? message : withoutSentByMembers(message),
     });
     return;
   } catch (error) {
@@ -498,18 +511,24 @@ const getAllMessageHistory = async (req: Request, res: Response): Promise<void> 
       return;
     }
 
+    const acting = await actingOrRespond(req, res, userId);
+    if (acting === undefined) return;
+
     // No extra query needed here — this lookup already existed, it just was not
     // scoped to the caller. The tightened filter rides the existing
-    // {"participants.user":1, orderId:1} compound index.
-    const conversation = await conversationModel
-      .findOne({
-        orderId: orderId,
-        ...participantOf(userId),
-      })
-      .select("_id")
-      .lean();
+    // {"participants.user":1, orderId:1} compound index. Acting: only an
+    // order the agency sells.
+    const conversation: { _id: unknown } | null = acting
+      ? await findAgencyConversationByOrder(String(orderId), acting.sellerUserId)
+      : await conversationModel
+          .findOne({
+            orderId: orderId,
+            ...participantOf(userId),
+          })
+          .select("_id")
+          .lean();
     if (!conversation) {
-      console.warn("[access] message history refused", { orderId, userId });
+      console.warn("[access] message history refused", { orderId, userId, acting: Boolean(acting) });
       res.status(404).json(messages.CONVERSATION_NOT_FOUND);
       return;
     }
@@ -523,7 +542,7 @@ const getAllMessageHistory = async (req: Request, res: Response): Promise<void> 
     res.status(200).json({
       code: messages.SUCCESSFULLY.code,
       message: messages.SUCCESSFULLY.message,
-      data: message,
+      data: acting ? message : withoutSentByMembers(message),
     });
     return;
   } catch (error) {

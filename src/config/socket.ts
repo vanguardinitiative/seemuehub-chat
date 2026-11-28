@@ -9,6 +9,7 @@ import { pushReaction } from "@/services/chat-push";
 import { writeDelivered } from "@/services/delivered";
 import { blockedInConversation } from "@/services/user-blocks";
 import { registerSocketHandlers } from "@/socket/handlers";
+import { authorizeAgencyActing, findAgencyConversation } from "@/services/agency-chat";
 
 export type { SetupMessage as DataType } from "@/socket/handlers";
 
@@ -55,6 +56,13 @@ export const setupSocketService = (server: any) => {
     // User blocks (STORE-SAFETY-CONTRACT.md §2.2): REACT_MESSAGE, TYPING and
     // DELIVERED in a blocked pair's private conversation are dropped.
     blockedInConversation,
+    // Agency teams in their order chats (services/agency-chat.ts): a member's
+    // socket with auth.actingFor joins the agency's room at SETUP and answers
+    // its order conversations as the selling account, each time with the
+    // backend's say-so (kept 5 s). AGENCY_CHAT_ENABLED=false ignores it.
+    agencyChat: env.AGENCY_CHAT_ENABLED !== "false",
+    authorizeAgency: (actorUserId, sellerUserId) => authorizeAgencyActing(actorUserId, sellerUserId),
+    isAgencyConversation: async (conversationId, sellerUserId) => Boolean(await findAgencyConversation(conversationId, sellerUserId)),
   });
 
   return io;

@@ -16,6 +16,10 @@ import { OrgChatRefusal, announceOrgMessage, sendAsOrganization } from "@/servic
 import { ORDER_COMPLETED_MESSAGE, isCompletedOrderChat } from "@/utils/order-chat";
 import { CHAT_USER_BLOCKED, CHAT_USER_BLOCKED_MESSAGE } from "@/utils/user-blocks";
 import { isPrivateConversationBlocked } from "@/services/user-blocks";
+import { pub } from "@/config/redis";
+import { pushChatMessage } from "@/services/chat-push";
+import { findAgencyConversation } from "@/services/agency-chat";
+import { actingOrRespond } from "@/controllers/agency-acting";
 const messageRoute: IRouter = Router();
 
 /** POST /messages' refusals: `{ success: false, errors: { code, message } }`, the type and sticker ones with their CHAT-400 fields too. */
@@ -38,6 +42,55 @@ messageRoute.post("/", checkAuthorizationMiddleware, async (req, res) => {
     if (sticker && !sticker.ok) return void res.status(400).json(invalid("INVALID_STICKER"));
     if (!isObjectIdString(conversationId))
       return void res.status(404).json(NOT_FOUND);
+
+    // X-Seemue-Acting-For: a member of an agency answers one of the agency's
+    // order conversations as its selling account (services/agency-chat.ts).
+    // Without the header, null, and the send is the caller's as before.
+    const acting = await actingOrRespond(req, res, actorUserId);
+    if (acting === undefined) return;
+    if (acting) {
+      const conversation: any = await findAgencyConversation(conversationId, acting.sellerUserId, "_id conversationType participants orderStatus");
+      if (!conversation) return void res.status(404).json(NOT_FOUND);
+      if (isCompletedOrderChat(conversation))
+        return void res.status(403).json(refused("ORDER_COMPLETED", ORDER_COMPLETED_MESSAGE));
+      const message = await messageModel.create({
+        // The buyer sees the agency: the sender is its selling account.
+        sender: acting.sellerUserId,
+        actorUserId: acting.sellerUserId,
+        // Who on the team wrote it, for the agency's own view only.
+        ...(acting.delegated ? { sentByMember: acting.actorUserId } : {}),
+        conversation: conversationId,
+        ...(sticker?.ok
+          ? { content: sticker.content, messageType: MessageType.STICKER, attachments: sticker.attachments, fileUploaded: true }
+          : { content: body ?? content, messageType: "TEXT" }),
+      });
+      const updated = await conversationModel
+        .findOneAndUpdate(
+          { _id: conversation._id },
+          {
+            $set: {
+              latestMessageData: {
+                senderId: acting.sellerUserId,
+                messageId: String(message._id),
+                messageType: message.messageType,
+                content: message.content,
+                sendAt: message.sendAt,
+                readAllAt: null,
+                isDeleted: false,
+              },
+            },
+          },
+          { new: true }
+        )
+        .lean();
+      const stored = JSON.parse(JSON.stringify(message));
+      // Live to the buyer and the selling account (deliverNewMessage takes
+      // sentByMember off) and to the agency's acting members (socket/agency.ts);
+      // then the push to the buyer's phones, which never names the member.
+      void pub.publish("SEND_MESSAGE", JSON.stringify({ conversation: updated, messageData: stored }));
+      void pushChatMessage(updated as any, stored);
+      return void res.status(201).json({ success: true, data: stored });
+    }
 
     // A member answering for the company: the organization routes' send
     // (src/services/org-chat.ts), which checks the member and the block.

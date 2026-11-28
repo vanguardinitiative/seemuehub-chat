@@ -11,6 +11,8 @@ import { isReadFor, type ReadStateConversation } from "@/utils/read-state";
 import { deliverPage } from "@/services/delivered";
 import { blocksAround, isPairBlocked } from "@/services/user-blocks";
 import { isObjectIdString } from "@/utils/ids";
+import { agencyListFilter, findAgencyConversation, ordersSoldBy } from "@/services/agency-chat";
+import { actingOrRespond } from "@/controllers/agency-acting";
 import { PARTICIPANT_FIELDS, PARTICIPANT_FIELDS_ONLINE, withPublicParticipants } from "@/utils/participant-public";
 import {
   CHAT_USER_BLOCKED,
@@ -258,12 +260,21 @@ const getConversation = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const conversation = await conversationModel
-      .findOne({
-        _id: id,
-        ...participantOf(userId),
-      })
-      .populate("participants.user", PARTICIPANT_FIELDS);
+    // X-Seemue-Acting-For: an agency's member opens one of its order
+    // conversations as the selling account; only one the agency sells.
+    const acting = await actingOrRespond(req, res, userId);
+    if (acting === undefined) return;
+    const readerId = acting ? acting.sellerUserId : userId;
+    const allowed = acting ? await findAgencyConversation(String(id), acting.sellerUserId) : true;
+
+    const conversation = allowed
+      ? await conversationModel
+          .findOne({
+            _id: id,
+            ...participantOf(readerId),
+          })
+          .populate("participants.user", PARTICIPANT_FIELDS)
+      : null;
     if (!conversation) {
       // 404 rather than 403, and deliberately the same 404 a missing
       // conversation gets. A 403 would confirm the id is real, which is exactly
@@ -283,9 +294,10 @@ const getConversation = async (req: Request, res: Response): Promise<void> => {
     );
     if (data.latestMessageData) {
       const messageId = data.latestMessageData.messageId;
-      let isRead = isReadFor(data, userId);
+      // For a member, whether the agency has read it.
+      let isRead = isReadFor(data, readerId);
       if (!isRead && messageId) {
-        isRead = isReadFor(data, userId, (await legacyReadMap([messageId], userId)).get(String(messageId)));
+        isRead = isReadFor(data, readerId, (await legacyReadMap([messageId], readerId)).get(String(messageId)));
       }
       data.latestMessageData = { ...data.latestMessageData, isRead };
     }
@@ -341,12 +353,20 @@ interface IConversationData extends ReadStateConversation {
 const getAllConversions = async (req: Request, res: Response): Promise<void> => {
   try {
     const { search, skip = "0", limit = "100", orderStatus } = req.query as QueryParams;
-    const userId = (req as any).user.userId;
+    const callerId = (req as any).user.userId;
+    // X-Seemue-Acting-For: an agency's member lists its order conversations,
+    // as the selling account - the ones it sells, nothing else
+    // (services/agency-chat.ts). Without it, the caller's own, as before.
+    const acting = await actingOrRespond(req, res, String(callerId));
+    if (acting === undefined) return;
+    const userId = acting ? acting.sellerUserId : callerId;
     const skipNumber = parseInt(skip, 10);
     const limitNumber = parseInt(limit, 10);
-    const query: ConversationQuery = {
-      "participants.user": new Types.ObjectId(userId),
-    };
+    const query: ConversationQuery = acting
+      ? (agencyListFilter(acting.sellerUserId) as unknown as ConversationQuery)
+      : {
+          "participants.user": new Types.ObjectId(userId),
+        };
     // No filter means every conversation, cancelled orders included.
     //
     // This used to default to `orderStatus: { $ne: CANCELLED }`. Once the
@@ -388,11 +408,21 @@ const getAllConversions = async (req: Request, res: Response): Promise<void> => 
       ];
     }
 
-    const conversations = await conversationModel
+    const found = await conversationModel
       .find(query)
       .populate("participants.user", PARTICIPANT_FIELDS_ONLINE)
       .sort({ updatedAt: -1 })
       .lean<IConversationData[]>();
+    // Acting: of the selling account's order conversations, the orders it
+    // SELLS (one read of the orders not yet known). Never its purchases.
+    let conversations = found;
+    if (acting) {
+      const sold = await ordersSoldBy(
+        found.map((conversation) => (conversation as { orderId?: unknown }).orderId),
+        acting.sellerUserId
+      );
+      conversations = found.filter((conversation) => sold.has(String((conversation as { orderId?: unknown }).orderId)));
+    }
 
     // User blocks (STORE-SAFETY-CONTRACT.md §2.2): one find for every block
     // between the caller and the other people of their private one-to-one

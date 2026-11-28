@@ -58,6 +58,8 @@ export interface SetupMessage {
   partners: string[];
   /** The `org:{orgId}` rooms of the organizations whose chats this member may LIST (verified sockets only). */
   orgRooms?: string[];
+  /** The `agency:{sellerUserId}` room of the agency this member acts for, once the backend allowed it (socket/agency.ts). */
+  agencyRooms?: string[];
 }
 
 /**
@@ -138,6 +140,16 @@ export interface SocketDeps {
    * TYPING and DELIVERED in one are dropped, silently. Absent: no blocks.
    */
   blockedInConversation?: (conversationId: string, userId: string) => Promise<boolean>;
+  /**
+   * Agency teams in order chats (services/agency-chat.ts): whether a member
+   * may act as the selling account right now (the backend's answer, kept
+   * 5 s; may throw when the backend cannot be asked), and whether a
+   * conversation is an order conversation that account SELLS. Absent, or
+   * `agencyChat: false`: a socket's `auth.actingFor` is ignored, as before.
+   */
+  authorizeAgency?: (actorUserId: string, sellerUserId: string) => Promise<{ allow: boolean; code?: string }>;
+  isAgencyConversation?: (conversationId: string, sellerUserId: string) => Promise<boolean>;
+  agencyChat?: boolean;
   /** The clock for the throttles; Date.now unless a test passes one. */
   now?: () => number;
   /** Timers for DELIVERED's deferred write; setTimeout / clearTimeout unless a test passes its own. */
@@ -174,6 +186,9 @@ const RESERVED_MESSAGE_FIELDS = [
   // A Seemue AI card: only POST /agent-messages (seemuehub-backend) writes
   // one, on an AGENT message (AGENT-CONTRACT.md §8.1).
   "agent",
+  // The agency team member behind a message: only an authorised acting
+  // send sets it (checkMessage below, services/agency-chat.ts).
+  "sentByMember",
 ] as const;
 
 const isObjectId = (value: unknown): value is string =>
@@ -186,6 +201,28 @@ const withoutReservedFields = (data: Record<string, unknown>): MessagePayload =>
   const copy: Record<string, unknown> = { ...data };
   for (const field of RESERVED_MESSAGE_FIELDS) delete copy[field];
   return copy as MessagePayload;
+};
+
+/** Whether a socket's auth.actingFor is taken into account: wired and switched on. */
+const agencyActingOn = (deps: SocketDeps): boolean =>
+  deps.agencyChat !== false && typeof deps.authorizeAgency === "function" && typeof deps.isAgencyConversation === "function";
+
+/**
+ * Null when `actorUserId` may act as `sellerUserId` right now; otherwise the
+ * ERROR code to answer with - the backend's refusal, or
+ * AGENCY_CHAT_UNAVAILABLE when it could not be asked (fail closed).
+ */
+const agencyRefusal = async (deps: SocketDeps, actorUserId: string, sellerUserId: string): Promise<SocketErrorCode | null> => {
+  try {
+    const decision = await deps.authorizeAgency!(actorUserId, sellerUserId);
+    if (decision.allow) return null;
+    return (["AGENCY_MEMBERSHIP_REQUIRED", "AGENCY_PERMISSION_DENIED", "AGENCY_NOT_APPROVED"].includes(String(decision.code))
+      ? decision.code
+      : "AGENCY_MEMBERSHIP_REQUIRED") as SocketErrorCode;
+  } catch (error) {
+    console.error("agency authorize failed", { userId: actorUserId, error: error instanceof Error ? error.message : error });
+    return "AGENCY_CHAT_UNAVAILABLE";
+  }
 };
 
 export const registerSocketHandlers = (io: Server, deps: SocketDeps): void => {
@@ -302,7 +339,24 @@ const handleSetup = async (socket: Socket, deps: SocketDeps, raw: unknown): Prom
     }
   }
 
+  // An agency team member acting for its selling account (auth.actingFor):
+  // the backend decides, and the socket joins the agency's room only when
+  // it allows (socket/agency.ts). Refused: an ERROR, and the socket is set
+  // up as the member themselves. The selling account itself asks nothing:
+  // its own room already hears its conversations.
+  const agencyRooms: string[] = [];
   const socketData = dataOf(socket);
+  if (actor.kind === "verified" && agencyActingOn(deps) && socketData.actingFor && socketData.actingFor !== userId) {
+    const code = await agencyRefusal(deps, userId, socketData.actingFor);
+    if (code) {
+      logEvent({ msg: "agency_setup_refused", code, socketId: socket.id, userId, actingFor: socketData.actingFor });
+      refuse(socket, "SETUP", code, { actingFor: socketData.actingFor });
+    } else {
+      agencyRooms.push(`agency:${socketData.actingFor}`);
+      socketData.agencyRoom = agencyRooms[0];
+    }
+  }
+
   socketData.roomUserId = userId;
   socketData.partners = partners;
   socketData.orgRooms = orgRooms;
@@ -310,6 +364,7 @@ const handleSetup = async (socket: Socket, deps: SocketDeps, raw: unknown): Prom
   const message: SetupMessage = { userId, socketId: socket.id, partners };
   if (conversationId) message.conversationId = conversationId;
   if (orgRooms.length > 0) message.orgRooms = orgRooms;
+  if (agencyRooms.length > 0) message.agencyRooms = agencyRooms;
   await deps.publish("SETUP", JSON.stringify(message));
 };
 
@@ -416,6 +471,25 @@ const checkMessage = async (
   const conversationId = message.conversationId;
   if (event === "NEW_GROUP_MESSAGE" || (conversationId !== undefined && conversationId !== null && conversationId !== "")) {
     if (!isObjectId(conversationId) || !(await deps.isParticipant(conversationId, actor.userId))) {
+      // Not a participant: an agency team member may still answer an order
+      // conversation the agency sells, AS its selling account, when the
+      // backend allows it right now (services/agency-chat.ts). The buyer
+      // sees the agency; the member is kept as sentByMember.
+      const sellerUserId = dataOf(socket).actingFor;
+      if (event === "NEW_MESSAGE" && isObjectId(conversationId) && sellerUserId && sellerUserId !== actor.userId && agencyActingOn(deps)) {
+        const code = await agencyRefusal(deps, actor.userId, sellerUserId);
+        if (code) {
+          logEvent({ msg: "message_refused", event, code, socketId: socket.id, userId: actor.userId, conversationId });
+          refuse(socket, event, code, { conversationId, _id: message._id ?? null });
+          return null;
+        }
+        if (await deps.isAgencyConversation!(conversationId, sellerUserId)) {
+          message.senderId = sellerUserId;
+          message.sentByMember = actor.userId;
+          logEvent({ msg: "agency_message", event, socketId: socket.id, userId: actor.userId, sellerUserId, conversationId });
+          return () => send(socket, io, message);
+        }
+      }
       logEvent({ msg: "message_refused", event, code: "NOT_PARTICIPANT", socketId: socket.id, userId: actor.userId, conversationId: conversationId ?? null });
       refuse(socket, event, "NOT_PARTICIPANT", { conversationId: conversationId ?? null, _id: message._id ?? null });
       return null;
