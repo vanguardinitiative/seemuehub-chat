@@ -14,7 +14,7 @@
 require("./helpers/offline"); // config/env (via chat-push) and a fake config/redis
 const test = require("node:test");
 const assert = require("node:assert");
-const { collect, connected, oid, settle, startServer, tokenFor, until } = require("./helpers/socket-harness");
+const { collect, connected, logged, oid, settle, startServer, tokenFor, until } = require("./helpers/socket-harness");
 
 const rooms = require("../dist/socket/rooms.js");
 const { deliverToAgencyTeams } = require("../dist/socket/agency.js");
@@ -241,6 +241,67 @@ test("old clients and the switch", async (t) => {
       client.emit("NEW_MESSAGE", { conversationId: SOLD, messageType: "TEXT", content: "x" });
       await until(() => errors.length > 0);
       assert.strictEqual(errors[0].code, "NOT_PARTICIPANT");
+      assert.deepStrictEqual(backend.asked, []);
+    } finally {
+      await server.close();
+    }
+  });
+});
+
+// Agency mode needs a VERIFIED token in every case (chat #19 enforces socket
+// auth; this keeps the agency's room and sends out of a tokenless socket's
+// reach even under the opt-in permissive mode).
+test("a socket without a token cannot use agency mode", async (t) => {
+  await t.test("enforce (the default): SETUP and NEW_MESSAGE are AUTH_REQUIRED, no agency room, no backend question", async () => {
+    reset();
+    const server = await start();
+    try {
+      const client = await connected(server.client({ actingFor: SELLER }));
+      const errors = collect(client, "ERROR");
+      assert.strictEqual(server.serverSocket(client).data.actingFor, undefined, "actingFor is never read without a token");
+      assert.ok(logged("acting_for_ignored", { reason: "NO_TOKEN" }).length > 0);
+      client.emit("SETUP", { userId: member.SERVICE });
+      client.emit("NEW_MESSAGE", { conversationId: SOLD, messageType: "TEXT", content: "x", senderId: member.SERVICE });
+      await until(() => errors.length >= 2);
+      assert.deepStrictEqual(errors.map((error) => [error.event, error.code]), [
+        ["SETUP", "AUTH_REQUIRED"],
+        ["NEW_MESSAGE", "AUTH_REQUIRED"],
+      ]);
+      assert.ok(!server.serverSocket(client).rooms.has(agencyRoom));
+      assert.deepStrictEqual(server.calls.private, []);
+      assert.deepStrictEqual(backend.asked, []);
+    } finally {
+      await server.close();
+    }
+  });
+
+  await t.test("permissive (opt-in): set up as the user it names, but never in the agency's room and never sending as the agency", async () => {
+    reset();
+    const server = await startServer({ mode: "permissive", deps: { authorizeAgency, isAgencyConversation, agencyChat: true } });
+    try {
+      const client = await connected(server.client({ actingFor: SELLER }));
+      const errors = collect(client, "ERROR");
+      client.emit("SETUP", { userId: member.SERVICE });
+      await until(() => server.serverSocket(client)?.rooms.has(member.SERVICE));
+      await settle();
+      assert.ok(!server.serverSocket(client).rooms.has(agencyRoom));
+      assert.strictEqual(server.serverSocket(client).data.agencyRoom, undefined);
+      client.emit("NEW_MESSAGE", { conversationId: SOLD, messageType: "TEXT", content: "x", senderId: member.SERVICE, sentByMember: member.SERVICE });
+      await until(() => errors.length > 0);
+      assert.strictEqual(errors[0].code, "NOT_PARTICIPANT");
+      assert.deepStrictEqual(server.calls.private, []);
+      assert.deepStrictEqual(backend.asked, []);
+    } finally {
+      await server.close();
+    }
+  });
+
+  await t.test("a token that does not verify, with actingFor: the connection is refused (TOKEN_INVALID)", async () => {
+    reset();
+    const server = await start();
+    try {
+      const error = await connected(server.client({ token: "not-a-jwt", actingFor: SELLER })).catch((err) => err);
+      assert.strictEqual(error?.data?.code, "TOKEN_INVALID");
       assert.deepStrictEqual(backend.asked, []);
     } finally {
       await server.close();

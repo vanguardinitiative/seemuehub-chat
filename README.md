@@ -65,6 +65,7 @@ connection with `connect_error`:
 | `TOKEN_EXPIRED` | Refresh the access token, then `socket.connect()` |
 | `TOKEN_INVALID` | Treat as signed out |
 | `RATE_LIMITED` | Only without a token: too many tokenless connections from this address (30 a minute); try again later |
+| `ACTING_FOR_INVALID` | Only with a token: `auth.actingFor` is not a user id (see [Agency order conversations](#agency-order-conversations)) |
 
 A socket that sends no token at all is a **legacy** socket (see
 `SOCKET_AUTH_MODE`).
@@ -93,7 +94,7 @@ and are refused with `ERROR` `INVALID_PAYLOAD`,
 Fields a client cannot set on a message: `sender`, `actorUserId`,
 `sendAsOrganizationId`, `isOrderMessage`, `orderId`, `orderStatus`,
 `orderStep`, `orderAction`, `isDeleted`, `deletedAt`, `deletedBy`,
-`deliveredAllAt`, `readAllAt`, `replyPreview`, `reactions`, `agent`. They are dropped (the
+`deliveredAllAt`, `readAllAt`, `replyPreview`, `reactions`, `agent`, `sentByMember`. They are dropped (the
 REST sends never read them at all). `isReply` is always the service's own
 verdict on `replyTo`.
 
@@ -450,13 +451,31 @@ EDITOR or VIEWER) lists, reads and answers them **as the selling account**
   socket stays its own user too (its own room and conversations). To leave
   agency mode, reconnect without `actingFor`.
 
+Agency mode always needs a **verified token**: REST behind the
+`Authorization` check, and a socket whose handshake token verified. A socket
+without a token never has its `actingFor` read (logged as
+`acting_for_ignored`): in enforce mode its `SETUP` and sends are
+`AUTH_REQUIRED` as usual, and even in the opt-in permissive mode it never
+joins an agency room or sends as an agency.
+
 Every acting read, send and delivery asks the backend `POST
 /api/v1/internal/provider-access/authorize` (`X-Internal-Key`,
 `permission: "orders:fulfil"`). The answer is kept 5 seconds, so a member who
 is removed, demoted, or whose agency is suspended loses access within
 seconds. A socket in the agency room is authorised again before each
 delivery, and a refused one is taken out of the room with an `ERROR`. The
-backend unreachable is a 503 `AGENCY_CHAT_UNAVAILABLE`: fail closed.
+backend unreachable is a 503 `AGENCY_CHAT_UNAVAILABLE`: fail closed. Like
+every request that carries `X-Internal-Key` (the org-chat authorize and the
+chat push too, `src/utils/internal-request.ts`), it never follows a redirect
+(`maxRedirects: 0`): a 3xx is a failure, so the key is never forwarded.
+
+The answers are cached in the shared Redis as `agencychat:auth:{selling
+account}:{member}` (5 s, refusals included). That **assumes a private,
+password-protected Redis** (reachable only by this service and the backend,
+with a non-empty `REDIS_PASSWORD`; an empty one connects without a password):
+anyone who could write that key could grant themselves the agency's chats for
+as long as they kept rewriting it. The org-chat answers (`orgchat:auth:*`)
+rest on the same assumption.
 
 Acting reaches only the order conversations the agency **sells**: the
 selling account is a participant, and the backend's order names it as the
@@ -468,7 +487,8 @@ stranger's.
 `sender` = the selling account, and `latestMessageData.senderId`, the push and
 every socket room a participant or a conversation page is in say so. The
 member is kept on the message as `sentByMember`, which only an acting read
-returns (REST with the header, or the agency room). The buyer's and the
+returns (REST with the header, or the agency room); a resent `_id` is
+confirmed with it only to a socket acting for that selling account. The buyer's and the
 selling account's own reads, `NEW_MESSAGE` / `NEW_MESSAGE_PAGE` to the
 participants, the backend push and the backend's read-only message mirror
 (which selects only `_id, sender, messageType, content, sendAt`) never carry

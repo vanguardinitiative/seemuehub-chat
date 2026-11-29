@@ -114,22 +114,38 @@ const defaultDeps: AgencyChatDeps = {
   },
 };
 
-/** One answer per selling account and member, for AUTH_CACHE_SECONDS. */
+/**
+ * One answer per selling account and member, for AUTH_CACHE_SECONDS. Both
+ * must be 24-hex ids (authorizeAgencyActing checks them first), so the key
+ * is always `agencychat:auth:{24 hex}:{24 hex}`.
+ */
 export const agencyAuthCacheKey = (sellerUserId: string, actorUserId: string) =>
   `agencychat:auth:${sellerUserId.toLowerCase()}:${actorUserId.toLowerCase()}`;
+
+/** A 24-hex id, lowercased; "" for anything else. */
+const hexId = (value: unknown): string => {
+  const id = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return isObjectIdString(id) ? id : "";
+};
 
 const asDecision = (data: unknown): AgencyAuthDecision | null =>
   data && typeof data === "object" && typeof (data as { allow?: unknown }).allow === "boolean" ? (data as AgencyAuthDecision) : null;
 
 /**
  * The backend's decision on `actorUserId` acting as `sellerUserId` in order
- * chats. The selling account itself is allowed without asking.
+ * chats. The selling account itself is allowed without asking. Both have to
+ * be 24-hex ids: anything else is refused (MEMBERSHIP_REQUIRED) before the
+ * cache or the backend is asked. resolveAgencyActing answers a malformed
+ * header with ACTING_FOR_INVALID before it gets here.
  */
 export const authorizeAgencyActing = async (
-  actorUserId: string,
-  sellerUserId: string,
+  actorUserIdRaw: string,
+  sellerUserIdRaw: string,
   deps: AgencyChatDeps = defaultDeps
 ): Promise<AgencyAuthDecision> => {
+  const sellerUserId = hexId(sellerUserIdRaw);
+  const actorUserId = hexId(actorUserIdRaw);
+  if (!sellerUserId || !actorUserId) return { allow: false, code: "AGENCY_MEMBERSHIP_REQUIRED" };
   if (actorUserId === sellerUserId) return { allow: true, delegated: false, organizationId: null, role: null };
   const key = agencyAuthCacheKey(sellerUserId, actorUserId);
   const hit = await deps.cache.get(key).catch(() => null);
@@ -286,10 +302,4 @@ export const findAgencyConversationByOrder = async <T = any>(orderId: string, se
     .findOne({ ...agencyListFilter(sellerUserId), orderId })
     .select(select)
     .lean<T>();
-};
-
-/** The socket room an agency's acting members' sockets join (socket/agency.ts). */
-export const agencyRoomOf = (sellerUserId: unknown): string | null => {
-  const id = idString(sellerUserId);
-  return id && isObjectIdString(id) ? `agency:${id.toLowerCase()}` : null;
 };

@@ -38,6 +38,7 @@ import {
   type StoredReaction,
 } from "@/utils/reactions";
 import { idString } from "@/utils/ids";
+import { agencyRoomOf } from "@/utils/agency-chat";
 import { checkSticker } from "@/utils/sticker";
 import { serialize } from "@/utils/serialize";
 import { TYPING_RULES, makeRoomForTyping, membershipExpired, newTypingEntry, stillTyping, typingPasses, type TypingEntry } from "./typing";
@@ -431,16 +432,18 @@ const handleSetup = async (socket: Socket, deps: SocketDeps, raw: unknown): Prom
   // it allows (socket/agency.ts). Refused: an ERROR, and the socket is set
   // up as the member themselves. The selling account itself asks nothing:
   // its own room already hears its conversations.
+  // Verified sockets only: actingFor is only ever set with a valid token.
   const agencyRooms: string[] = [];
   const socketData = dataOf(socket);
-  if (actor.kind === "verified" && agencyActingOn(deps) && socketData.actingFor && socketData.actingFor !== userId) {
+  const agencyRoom = actor.kind === "verified" ? agencyRoomOf(socketData.actingFor) : null;
+  if (agencyRoom && socketData.actingFor && agencyActingOn(deps) && socketData.actingFor !== userId) {
     const code = await agencyRefusal(deps, userId, socketData.actingFor);
     if (code) {
       logEvent({ msg: "agency_setup_refused", code, socketId: socket.id, userId, actingFor: socketData.actingFor });
       refuse(socket, "SETUP", code, { actingFor: socketData.actingFor });
     } else {
-      agencyRooms.push(`agency:${socketData.actingFor}`);
-      socketData.agencyRoom = agencyRooms[0];
+      agencyRooms.push(agencyRoom);
+      socketData.agencyRoom = agencyRoom;
     }
   }
 

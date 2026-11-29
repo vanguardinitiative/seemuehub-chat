@@ -274,6 +274,16 @@ test("POST /messages as the agency", async (t) => {
         assert.strictEqual(world.db.conversations.find((row) => row._id === C1).latestMessageData.senderId, SELLER);
         // The agency's own answer carries the member.
         assert.strictEqual(res.body.data.sentByMember, member[role]);
+        // The authorize request carries the key and never follows a redirect.
+        const authorize = world.backend.calls.filter((call) => new URL(call.url).pathname === "/api/v1/internal/provider-access/authorize");
+        assert.ok(authorize.length >= 1);
+        for (const call of authorize) {
+          assert.strictEqual(call.options.maxRedirects, 0);
+          assert.strictEqual(call.options.headers["X-Internal-Key"], "test-key");
+        }
+        // So does the push to the buyer's phones.
+        const pushes = world.backend.calls.filter((call) => new URL(call.url).pathname === "/api/v1/internal/push/chat");
+        for (const call of pushes) assert.strictEqual(call.options.maxRedirects, 0);
       } finally {
         world.restore();
       }

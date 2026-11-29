@@ -134,6 +134,13 @@ export const sendsToken = (socket: Socket): boolean => !isAbsent(socket.handshak
 export const socketAuthMiddleware = (socket: Socket, next: (err?: Error) => void): void => {
   const raw = socket.handshake.auth?.token;
   if (isAbsent(raw)) {
+    // Agency mode needs a verified token in every case: without one,
+    // `auth.actingFor` is never read into the socket's data, so SETUP and
+    // NEW_MESSAGE never act for an agency (socket/handlers.ts), whatever
+    // SOCKET_AUTH_MODE says. Logged so such clients can be found.
+    if (!isAbsent(socket.handshake.auth?.actingFor)) {
+      logEvent({ msg: "acting_for_ignored", reason: "NO_TOKEN", origin: origin(socket) });
+    }
     next();
     return;
   }

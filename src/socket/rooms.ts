@@ -2,7 +2,7 @@ import type { Server } from "socket.io";
 import { dataOf, logEvent, type SocketAuthMode } from "./auth";
 import { donationRoomOf } from "./donation-follow";
 import { isAgencyRoom } from "./agency";
-import { withoutSentByMember } from "@/utils/agency-chat";
+import { agencyRoomOf, withoutSentByMember } from "@/utils/agency-chat";
 
 /**
  * Who hears what, for the Redis subscribers in config/redis.ts. Kept free of
@@ -51,9 +51,9 @@ export const joinSetupRooms = (
   }
   // The agency room only for the socket that asked to act for that very
   // account (socket.data.actingFor), and was allowed at SETUP.
-  const actingFor = dataOf(socket).actingFor;
-  if (verified && actingFor && Array.isArray(message.agencyRooms)) {
-    for (const room of message.agencyRooms) if (isAgencyRoom(room) && room === `agency:${actingFor}`) socket.join(room);
+  const ownAgencyRoom = verified ? agencyRoomOf(dataOf(socket).actingFor) : null;
+  if (ownAgencyRoom && Array.isArray(message.agencyRooms)) {
+    for (const room of message.agencyRooms) if (isAgencyRoom(room) && room === ownAgencyRoom) socket.join(room);
   }
   return "joined";
 };

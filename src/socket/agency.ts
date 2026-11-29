@@ -1,5 +1,6 @@
 import type { Server } from "socket.io";
 import { dataOf, logEvent, refuse, type SocketErrorCode } from "./auth";
+import { agencyRoomOf } from "@/utils/agency-chat";
 
 /**
  * An agency team's live view of its order chats (services/agency-chat.ts).
@@ -59,7 +60,9 @@ export const deliverToAgencyTeams = async (
   const participants = [...new Set((conversation.participants ?? []).map((participant) => idOf(participant?.user)).filter(Boolean))];
   let delivered = 0;
   for (const sellerUserId of participants) {
-    const room = `agency:${sellerUserId}`;
+    // Only a valid id makes a room: never a bare "agency:" (utils/agency-chat.ts).
+    const room = agencyRoomOf(sellerUserId);
+    if (!room) continue;
     const members = io.sockets.adapter.rooms.get(room);
     if (!members || members.size === 0) continue;
     if ((await deps.orderSellerOf(conversation.orderId)) !== sellerUserId) continue;

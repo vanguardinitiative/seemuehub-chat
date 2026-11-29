@@ -12,7 +12,7 @@ import { participantOf, userIdOf } from "@/utils/conversation-access";
 import { isObjectIdString } from "@/utils/ids";
 import { DELIVERY_FIELDS, deliverConversation } from "@/services/delivered";
 import type { DeliveredConversation } from "@/utils/delivered";
-import { logEvent, refuse } from "@/socket/auth";
+import { dataOf, logEvent, refuse } from "@/socket/auth";
 import { resolveReply } from "./reply";
 import { isBlocked } from "@/utils/org-chat";
 import { isCompletedOrderChat } from "@/utils/order-chat";
@@ -21,7 +21,7 @@ import { serialize } from "@/utils/serialize";
 import { isPrivateConversationBlocked } from "@/services/user-blocks";
 import { findAgencyConversation, findAgencyConversationByOrder } from "@/services/agency-chat";
 import { actingOrRespond } from "@/controllers/agency-acting";
-import { withoutSentByMembers } from "@/utils/agency-chat";
+import { socketActsFor, withoutSentByMember, withoutSentByMembers } from "@/utils/agency-chat";
 
 /**
  * Thrown inside the send's transaction when the conversation is a company
@@ -129,8 +129,14 @@ const confirmResentMessage = async (
   if (!mongoose.Types.ObjectId.isValid(messageId) || !mongoose.Types.ObjectId.isValid(String(data.senderId))) return false;
   const stored = await messageModel.findOne({ _id: messageId, sender: data.senderId }).lean();
   if (!stored) return false;
-  // The shape SEND_MESSAGE delivers: the stored message through JSON.
-  socket.emit("CONVERSATION_LISTENING", { type: "NEW_MESSAGE", response: JSON.parse(JSON.stringify(stored)) });
+  // The shape SEND_MESSAGE delivers: the stored message through JSON. An
+  // agency's message names the team member who wrote it (sentByMember); that
+  // is the agency's own view, so only a socket acting for that selling
+  // account gets it back - not the selling account's own socket, nor anyone
+  // else who resends the id as its sender (utils/agency-chat.ts).
+  const plain = JSON.parse(JSON.stringify(stored));
+  const response = socketActsFor(dataOf(socket), String(data.senderId)) ? plain : withoutSentByMember(plain);
+  socket.emit("CONVERSATION_LISTENING", { type: "NEW_MESSAGE", response });
   logEvent({ msg: "message_resent", event, socketId: socket.id, userId: String(data.senderId), _id: messageId });
   return true;
 };
