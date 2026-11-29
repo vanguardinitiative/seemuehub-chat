@@ -12,6 +12,8 @@ import { publishDelivered } from "@/services/delivered";
 import { orgRoomOf } from "@/socket/rooms";
 import { env } from "@/config/env";
 import { isPrivateConversationBlocked } from "@/services/user-blocks";
+import { findAgencyConversation } from "@/services/agency-chat";
+import { actingOrRespond } from "@/controllers/agency-acting";
 
 interface ReadConversation {
   _id: mongoose.Types.ObjectId;
@@ -66,8 +68,8 @@ const updateReadStatus = async (req: Request, res: Response): Promise<void> => {
       return;
     }
     const conversationId = String(req.query.conversationId);
-    const readerId = userIdOf(req);
-    if (!readerId) {
+    const callerId = userIdOf(req);
+    if (!callerId) {
       res.status(401).json(messages.UNAUTHORIZED);
       return;
     }
@@ -75,6 +77,19 @@ const updateReadStatus = async (req: Request, res: Response): Promise<void> => {
       res.status(400).json(messages.INVALID_CONVERSATION_ID);
       return;
     }
+
+    // X-Seemue-Acting-For: an agency's member reading one of its order
+    // conversations reads it FOR THE AGENCY - the selling account's marks
+    // move, never the buyer's (services/agency-chat.ts). Only a conversation
+    // the agency sells; anything else is the same 404 as a stranger's.
+    const acting = await actingOrRespond(req, res, callerId);
+    if (acting === undefined) return;
+    if (acting && !(await findAgencyConversation(conversationId, acting.sellerUserId))) {
+      console.warn("[access] read status refused", { conversationId, userId: callerId, acting: true });
+      res.status(404).json(messages.CONVERSATION_NOT_FOUND);
+      return;
+    }
+    const readerId = acting ? acting.sellerUserId : callerId;
 
     // Record the read. Membership is part of the filter, so "not yours" and
     // "does not exist" are the same 404 (utils/conversation-access.ts). $max

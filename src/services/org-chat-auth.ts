@@ -1,4 +1,5 @@
 import axios from "axios";
+import { internalRequestOptions, type InternalRequestOptions } from "@/utils/internal-request";
 import { env } from "@/config/env";
 import { cache as redisCache } from "@/config/redis";
 
@@ -67,13 +68,14 @@ export class OrgChatUnavailableError extends Error {
 export interface OrgChatAuthDeps {
   /** Read per call: the configuration as it is now. */
   config: () => { backendUrl?: string; internalKey?: string };
-  post: (url: string, body: unknown, options: { timeout: number; headers: Record<string, string> }) => Promise<{ data?: unknown }>;
+  post: (url: string, body: unknown, options: InternalRequestOptions) => Promise<{ data?: unknown }>;
   cache: { get: (key: string) => Promise<string | null>; set: (key: string, value: string, ttlSeconds: number) => Promise<void> };
 }
 
 const defaultDeps: OrgChatAuthDeps = {
   config: () => ({ backendUrl: env.BACKEND_URL, internalKey: env.CHAT_INTERNAL_KEY }),
-  post: (url, body, options) => axios.post(url, body, options),
+  // maxRedirects: 0 whatever the caller passed: the key never follows a redirect.
+  post: (url, body, options) => axios.post(url, body, { ...options, maxRedirects: 0 }),
   // Looked up per call, so a test's stand-in for config/redis is the one used.
   cache: {
     get: async (key) => redisCache.get(key),
@@ -97,10 +99,7 @@ const call = async (route: string, body: unknown, deps: OrgChatAuthDeps): Promis
   if (!backendUrl || !internalKey) throw new OrgChatUnavailableError("BACKEND_URL or CHAT_INTERNAL_KEY is not set");
   const url = `${backendUrl.replace(/\/+$/, "")}${ORG_CHAT_INTERNAL_PATH}${route}`;
   try {
-    const response = await deps.post(url, body, {
-      timeout: ORG_CHAT_AUTH_TIMEOUT_MS,
-      headers: { "X-Internal-Key": internalKey },
-    });
+    const response = await deps.post(url, body, internalRequestOptions(internalKey, ORG_CHAT_AUTH_TIMEOUT_MS));
     return (response?.data as { data?: unknown } | undefined)?.data;
   } catch (error) {
     // Ids and the status only, as chat_push_failed.

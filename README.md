@@ -34,6 +34,7 @@ The tests need neither Mongo nor Redis.
 | `STICKER_URL_PREFIX` | no (`https://seemuehub-storage.s3.ap-southeast-1.amazonaws.com/images/`) | Where sticker images live; a `STICKER` message's attachment must start with it (see [Stickers](#stickers)). Only needs setting if the bucket moves. Not an https URL ending in `/`: the service stops at boot |
 | `ORG_CHAT_ENABLED` | no (`false`) | `true` turns on company ↔ candidate chat (see [Company conversations](#company-conversations)); needs `BACKEND_URL`, `CHAT_INTERNAL_KEY` and the backend's own `ORG_CHAT_ENABLED` |
 | `ADMIN_SESSION_ENFORCED` | no (`false`) | `true` lets only a password + TOTP admin session read chats; see [Admin oversight](#admin-oversight). Turned on together with the backend's own `ADMIN_SESSION_ENFORCED`. Any other value stops the service at boot |
+| `AGENCY_CHAT_ENABLED` | no (`true`) | `false` ignores `X-Seemue-Acting-For` and the socket's `auth.actingFor`: agency members are themselves only (see [Agency order conversations](#agency-order-conversations)). Needs `BACKEND_URL` and `CHAT_INTERNAL_KEY` to work; without them an acting request is a 503. Independent of `ORG_CHAT_ENABLED` |
 
 `.env.example` lists them all. In production these come from the `ENV`
 repository secret, which the deploy writes to `.env` for
@@ -64,6 +65,7 @@ connection with `connect_error`:
 | `TOKEN_EXPIRED` | Refresh the access token, then `socket.connect()` |
 | `TOKEN_INVALID` | Treat as signed out |
 | `RATE_LIMITED` | Only without a token: too many tokenless connections from this address (30 a minute); try again later |
+| `ACTING_FOR_INVALID` | Only with a token: `auth.actingFor` is not a user id (see [Agency order conversations](#agency-order-conversations)) |
 
 A socket that sends no token at all is a **legacy** socket (see
 `SOCKET_AUTH_MODE`).
@@ -92,7 +94,7 @@ and are refused with `ERROR` `INVALID_PAYLOAD`,
 Fields a client cannot set on a message: `sender`, `actorUserId`,
 `sendAsOrganizationId`, `isOrderMessage`, `orderId`, `orderStatus`,
 `orderStep`, `orderAction`, `isDeleted`, `deletedAt`, `deletedBy`,
-`deliveredAllAt`, `readAllAt`, `replyPreview`, `reactions`, `agent`. They are dropped (the
+`deliveredAllAt`, `readAllAt`, `replyPreview`, `reactions`, `agent`, `sentByMember`. They are dropped (the
 REST sends never read them at all). `isReply` is always the service's own
 verdict on `replyTo`.
 
@@ -218,6 +220,8 @@ forwarded `true`, which always goes. When a socket disconnects, it sends
 | `DONATION_NOT_FOLLOWABLE` | `FOLLOW_DONATION` refused, whatever the reason (the same answer, so ids cannot be probed): see [Payments and anonymous donations](#payments-and-anonymous-donations) |
 | `ORDER_COMPLETED` | `NEW_MESSAGE` / `NEW_GROUP_MESSAGE` into the chat of an order that is `COMPLETED` (see [Order conversations](#order-conversations)). Checked inside the send's transaction, which is aborted and not retried: nothing was stored, delivered or pushed. `_id` and `conversationId` as for `MESSAGE_SEND_FAILED` |
 | `CHAT_USER_BLOCKED` | `NEW_MESSAGE` into a private one-to-one conversation between a blocked pair, whoever blocked whom (see [User blocks](#user-blocks)). Checked inside the send's transaction, which is aborted and not retried: nothing was stored (not even the conversation a `receiverId` send would have made), delivered or pushed. `_id` and `conversationId` as for `MESSAGE_SEND_FAILED` |
+| `AGENCY_MEMBERSHIP_REQUIRED`, `AGENCY_PERMISSION_DENIED`, `AGENCY_NOT_APPROVED` | A socket acting for an agency (`auth.actingFor`) that the backend refused: on `SETUP` (no agency room), on `NEW_MESSAGE` (nothing stored), or with `event: "AGENCY"` when a delivery found the member removed (taken out of the agency room). See [Agency order conversations](#agency-order-conversations) |
+| `AGENCY_CHAT_UNAVAILABLE` | The backend could not be asked whether the socket may act for the agency: nothing was joined or stored; try again |
 
 ### Resending a message
 
@@ -428,6 +432,82 @@ with the message on `NEW_MESSAGE` and from `GET /messages`. `orderId` is left
 out when the conversation's is not an ObjectId (it would fail the message).
 `orderStep` is not `orderStatus`, which only takes order statuses. Messages
 stored before this have neither field. A client cannot set either one.
+
+## Agency order conversations
+
+An agency sells on .com through one user account, its **selling account**
+(seemuehub-backend `Organization.sellerUserId`). Its order conversations keep
+two participants: the buyer and that account. A member of the agency whose
+role holds `orders:fulfil` (OWNER, ADMIN, SERVICE; not BILLING, RECRUITER,
+EDITOR or VIEWER) lists, reads and answers them **as the selling account**
+(`src/services/agency-chat.ts`):
+
+- **REST:** send `X-Seemue-Acting-For: <selling account id>` on `GET
+  /conversations`, `GET /conversations/:id`, `GET /messages`, `GET
+  /messages/histories`, `POST /messages` and `PUT /message-status/read`.
+- **Socket:** connect with `io(url, { auth: { token, actingFor } })`. At
+  `SETUP` the socket also joins the agency's room `agency:{sellerUserId}`; a
+  `NEW_MESSAGE` to an agency conversation is sent as the selling account. The
+  socket stays its own user too (its own room and conversations). To leave
+  agency mode, reconnect without `actingFor`.
+
+Agency mode always needs a **verified token**: REST behind the
+`Authorization` check, and a socket whose handshake token verified. A socket
+without a token never has its `actingFor` read (logged as
+`acting_for_ignored`): in enforce mode its `SETUP` and sends are
+`AUTH_REQUIRED` as usual, and even in the opt-in permissive mode it never
+joins an agency room or sends as an agency.
+
+Every acting read, send and delivery asks the backend `POST
+/api/v1/internal/provider-access/authorize` (`X-Internal-Key`,
+`permission: "orders:fulfil"`). The answer is kept 5 seconds, so a member who
+is removed, demoted, or whose agency is suspended loses access within
+seconds. A socket in the agency room is authorised again before each
+delivery, and a refused one is taken out of the room with an `ERROR`. The
+backend unreachable is a 503 `AGENCY_CHAT_UNAVAILABLE`: fail closed. Like
+every request that carries `X-Internal-Key` (the org-chat authorize and the
+chat push too, `src/utils/internal-request.ts`), it never follows a redirect
+(`maxRedirects: 0`): a 3xx is a failure, so the key is never forwarded.
+
+The answers are cached in the shared Redis as `agencychat:auth:{selling
+account}:{member}` (5 s, refusals included). That **assumes a private,
+password-protected Redis** (reachable only by this service and the backend,
+with a non-empty `REDIS_PASSWORD`; an empty one connects without a password):
+anyone who could write that key could grant themselves the agency's chats for
+as long as they kept rewriting it. The org-chat answers (`orgchat:auth:*`)
+rest on the same assumption.
+
+Acting reaches only the order conversations the agency **sells**: the
+selling account is a participant, and the backend's order names it as the
+seller (`src/models/order.ts`, read only). It never reaches the agency's
+purchases, or its private and support chats; those are the same 404 as a
+stranger's.
+
+**What the buyer sees does not change.** A member's message is stored with
+`sender` = the selling account, and `latestMessageData.senderId`, the push and
+every socket room a participant or a conversation page is in say so. The
+member is kept on the message as `sentByMember`, which only an acting read
+returns (REST with the header, or the agency room); a resent `_id` is
+confirmed with it only to a socket acting for that selling account. The buyer's and the
+selling account's own reads, `NEW_MESSAGE` / `NEW_MESSAGE_PAGE` to the
+participants, the backend push and the backend's read-only message mirror
+(which selects only `_id, sender, messageType, content, sendAt`) never carry
+it. A client cannot set `sentByMember`.
+
+Read state: a member's `GET /messages` delivers and `PUT /message-status/read`
+reads **for the agency**. The selling account's `participants[]` marks move,
+never the buyer's. The list's `isRead` and unread counts are the agency's.
+
+Refusals: 400 `ACTING_FOR_INVALID` (the value is not an id), 403
+`AGENCY_MEMBERSHIP_REQUIRED` (not an ACTIVE member, or another agency), 403
+`AGENCY_PERMISSION_DENIED` (the role lacks `orders:fulfil`), 403
+`AGENCY_NOT_APPROVED`, and 503 `AGENCY_CHAT_UNAVAILABLE`, as `{ success: false,
+errors: { code, message } }`. Without the header or field nothing here runs.
+
+Not in agency mode yet: `TYPING`, `REACT_MESSAGE` and `DELIVERED` from a
+member's socket (answered `NOT_PARTICIPANT`, as before), and the buyer's
+`TYPING`, `READ_MESSAGE`, `REACTION` and `DELIVERED` to the agency room
+(members refetch). Members get no pushes; the selling account does.
 
 ## Company conversations
 

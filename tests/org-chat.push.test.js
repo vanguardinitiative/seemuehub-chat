@@ -127,11 +127,11 @@ const deps = ({ answer = { allow: true, organization: null }, post } = {}) => {
 };
 
 test("authorizeOrgChat", async (t) => {
-  await t.test("posts to the backend with X-Internal-Key and a 2 s timeout", async () => {
+  await t.test("posts to the backend with X-Internal-Key, a 2 s timeout and no redirects", async () => {
     const { calls, deps: d } = deps();
     await auth.authorizeOrgChat({ action: "OPEN", organizationId: ORG, actorUserId: MEMBER, candidateUserId: CANDIDATE, basis: "UNLOCK" }, d);
     assert.strictEqual(calls[0].url, "https://api.test/api/v1/internal/org-chat/authorize");
-    assert.deepStrictEqual(calls[0].options, { timeout: 2000, headers: { "X-Internal-Key": "test-key" } });
+    assert.deepStrictEqual(calls[0].options, { timeout: 2000, maxRedirects: 0, headers: { "X-Internal-Key": "test-key" } });
   });
 
   await t.test("LIST, READ and SEND share one answer per organization and member for 60 s; OPEN always asks", async () => {

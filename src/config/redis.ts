@@ -22,6 +22,15 @@ import {
   type TypingNotice,
 } from "@/socket/rooms";
 
+import { deliverToAgencyTeams, type AgencyDeliveryDeps } from "@/socket/agency";
+import { authorizeAgencyActing, orderSellerOf } from "@/services/agency-chat";
+
+/** The agency team delivery's lookups (socket/agency.ts): who sells an order, and the backend's say-so. */
+const agencyDeliveryDeps: AgencyDeliveryDeps = {
+  orderSellerOf,
+  authorize: (actorUserId, sellerUserId) => authorizeAgencyActing(actorUserId, sellerUserId),
+};
+
 // Redis configuration matching seemuehub-backend style
 const redisConfig = {
   socket: {
@@ -149,6 +158,13 @@ const subscribeToClient = async (io: Server): Promise<void> => {
         // The participants' rooms, the conversation's page room, and an
         // organization conversation's org:{orgId} room: see deliverNewMessage.
         deliverNewMessage(io, conversation, messageData);
+        // The agency's acting members, when it SELLS this order: each socket
+        // authorised again first, and the only place sentByMember goes
+        // (socket/agency.ts). Same 4 s wait as above for an upload.
+        const upload = ["FILE", "VIDEO", "VOICE"].includes(String((messageData as { messageType?: unknown })?.messageType ?? ""));
+        void deliverToAgencyTeams(io, conversation as any, { type: "NEW_MESSAGE", response: messageData }, agencyDeliveryDeps, {
+          delayMs: upload ? 4000 : 0,
+        }).catch((error) => console.error("agency delivery failed", error instanceof Error ? error.message : error));
       } catch (error) {
         if (error instanceof Error) {
           console.error(`Error processing SEND_MESSAGE: ${error.message}`);
@@ -252,6 +268,10 @@ const subscribeToClient = async (io: Server): Promise<void> => {
           participants.map((participant: { user: any }) => {
             io.to(participant.user.toString()).emit("CONVERSATION_LISTENING", dataResponse);
           })
+        );
+        // An order step in a conversation an agency sells: its acting members too.
+        void deliverToAgencyTeams(io, data, dataResponse, agencyDeliveryDeps).catch((error) =>
+          console.error("agency ORDER delivery failed", error instanceof Error ? error.message : error)
         );
       } catch (error) {
         console.error("error core socket", error instanceof Error ? error.message : "Unknown error", error);

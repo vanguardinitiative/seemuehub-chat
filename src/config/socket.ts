@@ -11,6 +11,7 @@ import { blockedInConversation } from "@/services/user-blocks";
 import { findDonationPayment } from "@/services/donation-payments";
 import { registerSocketHandlers } from "@/socket/handlers";
 import { logSocketAuthMode } from "@/socket/auth";
+import { authorizeAgencyActing, findAgencyConversation } from "@/services/agency-chat";
 
 export type { SetupMessage as DataType } from "@/socket/handlers";
 
@@ -60,6 +61,13 @@ export const setupSocketService = (server: any) => {
     blockedInConversation,
     // The signed-out donate page's FOLLOW_DONATION: the payment it names.
     findDonationPayment,
+    // Agency teams in their order chats (services/agency-chat.ts): a member's
+    // socket with auth.actingFor joins the agency's room at SETUP and answers
+    // its order conversations as the selling account, each time with the
+    // backend's say-so (kept 5 s). AGENCY_CHAT_ENABLED=false ignores it.
+    agencyChat: env.AGENCY_CHAT_ENABLED !== "false",
+    authorizeAgency: (actorUserId, sellerUserId) => authorizeAgencyActing(actorUserId, sellerUserId),
+    isAgencyConversation: async (conversationId, sellerUserId) => Boolean(await findAgencyConversation(conversationId, sellerUserId)),
   });
 
   return io;

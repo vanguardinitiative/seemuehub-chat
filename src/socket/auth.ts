@@ -39,6 +39,14 @@ export interface SocketData {
   partners?: string[];
   /** The `org:{orgId}` rooms SETUP joined (ORG-CHAT-CONTRACT.md §3.4): where this member may type for a company. */
   orgRooms?: string[];
+  /**
+   * The selling account the handshake asked to act for (`auth.actingFor`,
+   * services/agency-chat.ts). Verified sockets only; checked with the
+   * backend at SETUP and on every send and delivery.
+   */
+  actingFor?: string;
+  /** The `agency:{sellerUserId}` room SETUP joined once the backend allowed it (socket/agency.ts). */
+  agencyRoom?: string;
   /** When this socket's recent REACT_MESSAGEs were accepted, for the rate limit. */
   reactionTimes?: number[];
   /**
@@ -64,7 +72,12 @@ export type SocketErrorCode =
   | "ORG_CHAT_BLOCKED"
   | "ORDER_COMPLETED"
   | "CHAT_USER_BLOCKED"
-  | "DONATION_NOT_FOLLOWABLE";
+  | "DONATION_NOT_FOLLOWABLE"
+  // An agency team member acting for its selling account (services/agency-chat.ts).
+  | "AGENCY_MEMBERSHIP_REQUIRED"
+  | "AGENCY_PERMISSION_DENIED"
+  | "AGENCY_NOT_APPROVED"
+  | "AGENCY_CHAT_UNAVAILABLE";
 
 const ERROR_MESSAGES: Record<SocketErrorCode, string> = {
   AUTH_REQUIRED: "Connect with auth: { token } to use this event",
@@ -79,6 +92,10 @@ const ERROR_MESSAGES: Record<SocketErrorCode, string> = {
   CHAT_USER_BLOCKED: "You can't message this person",
   // One answer for every reason, so it says nothing about which ids exist.
   DONATION_NOT_FOLLOWABLE: "This donation can't be followed",
+  AGENCY_MEMBERSHIP_REQUIRED: "You are not on this agency's team, so you cannot act for it",
+  AGENCY_PERMISSION_DENIED: "Your role in this agency does not allow this",
+  AGENCY_NOT_APPROVED: "This agency is not approved or is suspended, so no one can act for it right now",
+  AGENCY_CHAT_UNAVAILABLE: "The agency's access could not be checked right now; try again shortly",
 };
 
 /** Every refusal goes out as one `ERROR` event of this shape. */
@@ -117,14 +134,33 @@ export const sendsToken = (socket: Socket): boolean => !isAbsent(socket.handshak
 export const socketAuthMiddleware = (socket: Socket, next: (err?: Error) => void): void => {
   const raw = socket.handshake.auth?.token;
   if (isAbsent(raw)) {
+    // Agency mode needs a verified token in every case: without one,
+    // `auth.actingFor` is never read into the socket's data, so SETUP and
+    // NEW_MESSAGE never act for an agency (socket/handlers.ts), whatever
+    // SOCKET_AUTH_MODE says. Logged so such clients can be found.
+    if (!isAbsent(socket.handshake.auth?.actingFor)) {
+      logEvent({ msg: "acting_for_ignored", reason: "NO_TOKEN", origin: origin(socket) });
+    }
     next();
     return;
   }
   try {
     const { userId, expiresAt } = verifyAccessToken(raw);
+    // `auth.actingFor`: an agency team member acting for its selling account
+    // (services/agency-chat.ts). Only with a token. A value that is not an id
+    // refuses the connection, like a bad token: ACTING_FOR_INVALID.
+    const actingFor = socket.handshake.auth?.actingFor;
+    if (!isAbsent(actingFor)) {
+      if (typeof actingFor !== "string" || !/^[0-9a-fA-F]{24}$/.test(actingFor.trim())) {
+        logEvent({ msg: "socket_auth_refused", code: "ACTING_FOR_INVALID", origin: origin(socket) });
+        next(Object.assign(new Error("ACTING_FOR_INVALID"), { data: { code: "ACTING_FOR_INVALID" } }));
+        return;
+      }
+    }
     const data = dataOf(socket);
     data.userId = userId;
     data.tokenExpiresAt = expiresAt;
+    if (typeof actingFor === "string" && !isAbsent(actingFor)) data.actingFor = actingFor.trim().toLowerCase();
     next();
   } catch (error) {
     const code = error instanceof AccessTokenError ? error.code : "TOKEN_INVALID";

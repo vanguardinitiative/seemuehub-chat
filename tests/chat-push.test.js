@@ -178,7 +178,7 @@ test("pushChatMessage", async (t) => {
   const sender = oid();
   const receiver = oid();
 
-  await t.test("posts the body to the backend with X-Internal-Key and a short timeout", async () => {
+  await t.test("posts the body to the backend with X-Internal-Key, a short timeout and no redirects", async () => {
     const { calls, deps } = recorder({ backendUrl: "https://api.example.test/" });
     const conversation = conversationOf(sender, receiver);
     await pushChatMessage(conversation, messageFrom(sender), deps);
@@ -186,7 +186,7 @@ test("pushChatMessage", async (t) => {
     assert.strictEqual(calls.length, 1);
     assert.strictEqual(calls[0].url, `https://api.example.test${CHAT_PUSH_PATH}`);
     assert.strictEqual(CHAT_PUSH_PATH, "/api/v1/internal/push/chat");
-    assert.deepStrictEqual(calls[0].options, { timeout: 3000, headers: { "X-Internal-Key": "test-key" } });
+    assert.deepStrictEqual(calls[0].options, { timeout: 3000, maxRedirects: 0, headers: { "X-Internal-Key": "test-key" } });
     assert.deepStrictEqual(calls[0].body.recipientIds, [receiver]);
   });
 
@@ -360,13 +360,13 @@ test("pushReaction", async (t) => {
   const reactor = oid();
   const push = { conversationId: oid(), authorId: author, reactorId: reactor, emoji: "👍", members: [{ userId: author, isMuted: false }, { userId: reactor, isMuted: false }] };
 
-  await t.test("posts one request to the backend with X-Internal-Key", async () => {
+  await t.test("posts one request to the backend with X-Internal-Key and no redirects", async () => {
     const { calls, deps } = recorder();
     await pushReaction(push, deps);
     assert.strictEqual(calls.length, 1);
     assert.strictEqual(calls[0].url, `https://api.example.test${CHAT_PUSH_PATH}`);
     assert.deepStrictEqual(calls[0].body, { conversationId: push.conversationId, senderId: reactor, recipientIds: [author], messageType: "REACTION", snippet: "👍" });
-    assert.deepStrictEqual(calls[0].options, { timeout: 3000, headers: { "X-Internal-Key": "test-key" } });
+    assert.deepStrictEqual(calls[0].options, { timeout: 3000, maxRedirects: 0, headers: { "X-Internal-Key": "test-key" } });
   });
 
   await t.test("nothing to tell: no request", async () => {

@@ -150,6 +150,13 @@ export interface IMessage extends Document {
   isOrderMessage?: boolean; // Whether this is an order-related message
   sendAsOrganizationId?: mongoose.Types.ObjectId;
   actorUserId?: mongoose.Types.ObjectId;
+  /**
+   * An agency's order chat: the team member who wrote this message for the
+   * agency's selling account (`sender`). For the agency's own view only:
+   * utils/agency-chat.ts takes it off everything a buyer can receive.
+   * Absent on every other message.
+   */
+  sentByMember?: mongoose.Types.ObjectId;
   /** AGENT messages only. */
   agent?: IAgentMessage;
 }
@@ -263,6 +270,8 @@ const messageSchema = new Schema<IMessage>(
     },
     sendAsOrganizationId: { type: Schema.Types.ObjectId, ref: "Organization", index: true },
     actorUserId: { type: Schema.Types.ObjectId, ref: "User" },
+    // No index: nothing queries by it.
+    sentByMember: { type: Schema.Types.ObjectId, ref: "User" },
     // AGENT messages only; absent on every other message. The card's shape is
     // checked before the write (utils/agent-message.ts), so no validators
     // here could fail a send that already passed.

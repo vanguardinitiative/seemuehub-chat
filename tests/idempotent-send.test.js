@@ -194,6 +194,41 @@ for (const [label, send, event] of SENDS) {
       assert.deepStrictEqual(run.steps, ["start", "insert", "abort", "end"]);
     });
 
+    // An agency's message (PR 10, services/agency-chat.ts): stored with the
+    // selling account as `sender` and the team member as `sentByMember`. The
+    // resend answers the stored message to whoever resends the id as that
+    // sender, so the member is taken off unless the resending socket acts for
+    // that very selling account (utils/agency-chat.ts socketActsFor).
+    await t.test("an agency message: sentByMember goes back only to a socket acting for that selling account", async () => {
+      const member = oid();
+      const resend = async (socketData) => {
+        const _id = oid();
+        const stored = { ...storedMessage(_id), sentByMember: new Types.ObjectId(member) };
+        const run = install({ insertError: duplicateId(_id), stored });
+        if (socketData) run.socket.data = socketData;
+        try {
+          await quietly(() => send(run.socket, null, payload(_id)));
+        } finally {
+          run.restore();
+        }
+        assert.deepStrictEqual(run.emitted.map((e) => e.event), ["CONVERSATION_LISTENING"]);
+        return run.emitted[0].payload.response;
+      };
+
+      // The selling account's own socket, and a legacy socket naming it.
+      for (const socketData of [{ userId: sender }, { userId: sender, actingFor: sender }, undefined, {}]) {
+        const response = await resend(socketData);
+        assert.strictEqual(response.sentByMember, undefined, JSON.stringify(socketData ?? null));
+        assert.strictEqual(response.sender, sender, "the rest of the stored message is unchanged");
+        assert.strictEqual(response.content, "hello");
+      }
+      // A socket acting for ANOTHER account, or one with no verified user.
+      assert.strictEqual((await resend({ userId: member, actingFor: oid() })).sentByMember, undefined);
+      assert.strictEqual((await resend({ actingFor: sender })).sentByMember, undefined);
+      // The member's own acting socket keeps the agency's view.
+      assert.strictEqual((await resend({ userId: member, actingFor: sender })).sentByMember, member);
+    });
+
     await t.test("the lookup itself fails: still the ERROR, and the session is ended", async () => {
       const _id = oid();
       const run = install({ insertError: duplicateId(_id), lookupError: new Error("lookup failed") });

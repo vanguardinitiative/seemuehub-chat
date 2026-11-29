@@ -68,6 +68,17 @@ const envSchema = z.object({
     z.enum(["true", "false"]).default("false")
   ),
 
+  // Agency teams in their order chats (src/services/agency-chat.ts): a member
+  // of an agency sends X-Seemue-Acting-For (REST) or auth.actingFor (socket)
+  // to read and answer the agency's order conversations as its selling
+  // account. On unless exactly "false"; off, the header and the handshake
+  // field are ignored and everything behaves as before. Independent of
+  // ORG_CHAT_ENABLED (company ↔ candidate chat).
+  AGENCY_CHAT_ENABLED: z.preprocess(
+    (value) => (typeof value === "string" && value.trim() !== "" ? value.trim().toLowerCase() : undefined),
+    z.enum(["true", "false"]).default("true")
+  ),
+
   // Staff RBAC (worktrees/ADMIN-RBAC-CONTRACT.md §8, src/middleware/admin.ts).
   // "true": the admin oversight endpoints take only an admin session - a
   // password + TOTP token (`aud: "admin"`) of an ACTIVE, enrolled staff member
