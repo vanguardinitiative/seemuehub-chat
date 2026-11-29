@@ -1,4 +1,5 @@
 import axios from "axios";
+import { internalRequestOptions, type InternalRequestOptions } from "@/utils/internal-request";
 import { Types } from "mongoose";
 import { env } from "@/config/env";
 import { cache as redisCache } from "@/config/redis";
@@ -98,13 +99,14 @@ export interface AgencyAuthDecision {
 export interface AgencyChatDeps {
   /** Read per call: the configuration as it is now. */
   config: () => { backendUrl?: string; internalKey?: string; enabled: boolean };
-  post: (url: string, body: unknown, options: { timeout: number; headers: Record<string, string> }) => Promise<{ data?: unknown }>;
+  post: (url: string, body: unknown, options: InternalRequestOptions) => Promise<{ data?: unknown }>;
   cache: { get: (key: string) => Promise<string | null>; set: (key: string, value: string, ttlSeconds: number) => Promise<void> };
 }
 
 const defaultDeps: AgencyChatDeps = {
   config: () => ({ backendUrl: env.BACKEND_URL, internalKey: env.CHAT_INTERNAL_KEY, enabled: env.AGENCY_CHAT_ENABLED !== "false" }),
-  post: (url, body, options) => axios.post(url, body, options),
+  // maxRedirects: 0 whatever the caller passed: the key never follows a redirect.
+  post: (url, body, options) => axios.post(url, body, { ...options, maxRedirects: 0 }),
   // Looked up per call, so a test's stand-in for config/redis is the one used.
   cache: {
     get: async (key) => redisCache.get(key),
@@ -147,7 +149,7 @@ export const authorizeAgencyActing = async (
     const response = await deps.post(
       `${backendUrl.replace(/\/+$/, "")}${PROVIDER_ACCESS_PATH}`,
       { actorUserId, sellerUserId, permission: ORDER_CHAT_PERMISSION },
-      { timeout: AUTH_TIMEOUT_MS, headers: { "X-Internal-Key": internalKey } }
+      internalRequestOptions(internalKey, AUTH_TIMEOUT_MS)
     );
     decision = asDecision((response?.data as { data?: unknown } | undefined)?.data);
   } catch (error) {

@@ -1,4 +1,5 @@
 import axios from "axios";
+import { internalRequestOptions, type InternalRequestOptions } from "@/utils/internal-request";
 import { Types } from "mongoose";
 import { env } from "@/config/env";
 import { isClientMessageType } from "@/utils/message-type";
@@ -238,7 +239,7 @@ export const reactionPushBody = (push: ReactionPush | null | undefined): ChatPus
 export interface ChatPushDeps {
   /** Read per call: the configuration as it is now. */
   config: () => { backendUrl?: string; internalKey?: string; orgChat?: boolean };
-  post: (url: string, body: unknown, options: { timeout: number; headers: Record<string, string> }) => Promise<unknown>;
+  post: (url: string, body: unknown, options: InternalRequestOptions) => Promise<unknown>;
 }
 
 const defaultDeps: ChatPushDeps = {
@@ -247,7 +248,8 @@ const defaultDeps: ChatPushDeps = {
     internalKey: env.CHAT_INTERNAL_KEY,
     orgChat: env.ORG_CHAT_ENABLED === "true",
   }),
-  post: (url, body, options) => axios.post(url, body, options),
+  // maxRedirects: 0 whatever the caller passed: the key never follows a redirect.
+  post: (url, body, options) => axios.post(url, body, { ...options, maxRedirects: 0 }),
 };
 
 /**
@@ -288,7 +290,7 @@ const postChatPushes = async (
     await Promise.all(
       bodies.map(async (body) => {
         try {
-          await deps.post(url, body, { timeout: CHAT_PUSH_TIMEOUT_MS, headers: { "X-Internal-Key": internalKey } });
+          await deps.post(url, body, internalRequestOptions(internalKey, CHAT_PUSH_TIMEOUT_MS));
         } catch (error) {
           // Ids and the status only: never the message text.
           const status = (error as { response?: { status?: number } })?.response?.status ?? null;
